@@ -1,0 +1,238 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/assetbrowser
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "AssetBrowser"
+          include ":app"
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '2.0.20' apply false
+          }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.searcher'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.searcher'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 5
+                  versionName '5.0'
+              }
+              buildTypes { release { minifyEnabled false } }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="Asset Browser" android:theme="@android:style/Theme.Material.NoActionBar" android:usesCleartextTraffic="true">
+                  <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/assetbrowser/MainActivity.kt <<'KOTEOF'
+          package com.searcher
+          import android.app.*
+          import android.content.*
+          import android.net.Uri
+          import android.os.*
+          import android.speech.RecognizerIntent
+          import android.view.*
+          import android.webkit.*
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import java.net.URLEncoder
+          class MainActivity : AppCompatActivity() {
+              private lateinit var web: WebView
+              private lateinit var bar: EditText
+              private lateinit var tabLabel: TextView
+              private val tabs = mutableListOf<String>()
+              private var currentTab = 0
+              private var incognito = false
+              private var adBlock = true
+              private var uploadCallback: ValueCallback<Array<Uri>>? = null
+              private val adHosts = listOf("doubleclick.net","googlesyndication.com","googleadservices.com","google-analytics.com","googletagmanager.com","connect.facebook.net","taboola.com","outbrain.com","popads.net","propellerads.com","exoclick.com","juicyads.com","adsterra.com","clickadu.com","criteo.com")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  bar = EditText(this).apply {
+                      hint = "Search or enter URL"
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                      setOnEditorActionListener { _, _, _ -> go(bar.text.toString()); true }
+                  }
+                  top.addView(bar); top.addView(btn("🎤") { voice() }); top.addView(btn("Go") { go(bar.text.toString()) })
+                  root.addView(top)
+                  val tools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  tabLabel = TextView(this).apply { text = " Tab 1 "; setPadding(8,16,8,16) }
+                  tools.addView(tabLabel)
+                  tools.addView(btn("+Tab") { newTab() })
+                  tools.addView(btn("Tabs") { showTabs() })
+                  tools.addView(btn("🕶️") { toggleIncognito() })
+                  tools.addView(btn("🛡️") { adBlock = !adBlock; toast("AdBlock " + if (adBlock) "ON" else "OFF") })
+                  tools.addView(btn("📷") { scanMenu() })
+                  root.addView(tools)
+                  web = WebView(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.mediaPlaybackRequiresUserGesture = false
+                      settings.allowFileAccess = true
+                      webViewClient = object : WebViewClient() {
+                          override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                              val host = request.url.host ?: ""
+                              if (adBlock && adHosts.any { host == it || host.endsWith(".$it") }) return WebResourceResponse("text/plain", "utf-8", "".byteInputStream())
+                              return null
+                          }
+                          override fun onPageFinished(view: WebView, url: String) {
+                              bar.setText(url)
+                              if (tabs.isNotEmpty()) tabs[currentTab] = url
+                              if (!incognito) saveHistory(view.title ?: url, url)
+                          }
+                      }
+                      webChromeClient = object : WebChromeClient() {
+                          override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                              uploadCallback = callback
+                              startActivityForResult(params.createIntent(), 100)
+                              return true
+                          }
+                      }
+                      setDownloadListener { url, _, d, mime, _ -> download(url, d, mime) }
+                  }
+                  root.addView(web)
+                  val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  bottom.addView(btn("◀") { if (web.canGoBack()) web.goBack() })
+                  bottom.addView(btn("▶") { if (web.canGoForward()) web.goForward() })
+                  bottom.addView(btn("⌂") { web.loadUrl("https://search.brave.com") })
+                  bottom.addView(btn("↻") { web.reload() })
+                  bottom.addView(btn("⭐") { bookmark() })
+                  bottom.addView(btn("☰") { menu() })
+                  root.addView(bottom)
+                  setContentView(root)
+                  tabs.add("https://search.brave.com")
+                  web.loadUrl(tabs[0])
+              }
+              private fun btn(text: String, click: () -> Unit) = Button(this).apply { this.text = text; setOnClickListener { click() } }
+              private fun go(input: String) {
+                  val q = input.trim(); if (q.isEmpty()) return
+                  val url = when {
+                      q.startsWith("http://") || q.startsWith("https://") -> q
+                      q.contains(".") && !q.contains(" ") -> "https://$q"
+                      else -> "https://search.brave.com/search?q=" + URLEncoder.encode(q, "UTF-8")
+                  }
+                  web.loadUrl(url)
+              }
+              private fun newTab() { tabs.add("https://search.brave.com"); currentTab = tabs.lastIndex; tabLabel.text = " Tab ${currentTab + 1} "; web.loadUrl(tabs[currentTab]) }
+              private fun showTabs() {
+                  AlertDialog.Builder(this).setTitle("Tabs (${tabs.size})")
+                      .setItems(tabs.mapIndexed { i, u -> "${i + 1}. $u" }.toTypedArray()) { _, i -> currentTab = i; tabLabel.text = " Tab ${i + 1} "; web.loadUrl(tabs[i]) }
+                      .setNegativeButton("Close current") { _, _ -> if (tabs.size > 1) { tabs.removeAt(currentTab); currentTab = 0; tabLabel.text = " Tab 1 "; web.loadUrl(tabs[0]) } }.show()
+              }
+              private fun toggleIncognito() {
+                  incognito = !incognito
+                  if (incognito) { CookieManager.getInstance().removeAllCookies(null); web.clearHistory(); web.clearCache(true); WebStorage.getInstance().deleteAllData() }
+                  toast(if (incognito) "Incognito ON" else "Incognito OFF")
+              }
+              private fun voice() {
+                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                  }
+                  try { startActivityForResult(intent, 101) } catch (e: Exception) { toast("Voice not available") }
+              }
+              private fun scanMenu() {
+                  val img = bar.text.toString()
+                  AlertDialog.Builder(this).setTitle("Scan Picture")
+                      .setItems(arrayOf("Google Lens", "Yandex Images", "Bing Visual", "TinEye")) { _, i ->
+                          when (i) {
+                              0 -> web.loadUrl("https://lens.google.com")
+                              1 -> web.loadUrl(if (img.startsWith("http")) "https://yandex.com/images/search?rpt=imageview&url=" + URLEncoder.encode(img, "UTF-8") else "https://yandex.com/images")
+                              2 -> web.loadUrl("https://www.bing.com/images")
+                              3 -> web.loadUrl("https://tineye.com")
+                          }
+                      }.show()
+              }
+              private fun download(url: String, disposition: String?, mime: String?) {
+                  val name = URLUtil.guessFileName(url, disposition, mime)
+                  val request = DownloadManager.Request(Uri.parse(url)).apply {
+                      setTitle(name)
+                      setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                      setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+                      addRequestHeader("User-Agent", web.settings.userAgentString)
+                      addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url) ?: "")
+                  }
+                  (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+                  toast("Downloading: $name")
+              }
+              private fun prefs() = getSharedPreferences("browser", MODE_PRIVATE)
+              private fun saveHistory(title: String, url: String) { val old = prefs().getString("history", "") ?: ""; prefs().edit().putString("history", "$title|$url\n$old").apply() }
+              private fun bookmark() { if (incognito) return toast("Disabled in Incognito"); val old = prefs().getString("bookmarks", "") ?: ""; prefs().edit().putString("bookmarks", "${web.title}|${web.url}\n$old").apply(); toast("Bookmarked") }
+              private fun menu() {
+                  AlertDialog.Builder(this).setTitle("Menu")
+                      .setItems(arrayOf("Bookmarks", "History", "Downloads", "Images search", "Videos search", "Clear data")) { _, i ->
+                          when (i) {
+                              0 -> showList("Bookmarks", prefs().getString("bookmarks", "") ?: "")
+                              1 -> showList("History", prefs().getString("history", "") ?: "")
+                              2 -> startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+                              3 -> web.loadUrl("https://search.brave.com/images?q=" + URLEncoder.encode(bar.text.toString(), "UTF-8"))
+                              4 -> web.loadUrl("https://search.brave.com/videos?q=" + URLEncoder.encode(bar.text.toString(), "UTF-8"))
+                              5 -> { prefs().edit().clear().apply(); CookieManager.getInstance().removeAllCookies(null); web.clearHistory(); web.clearCache(true); toast("Cleared") }
+                          }
+                      }.show()
+              }
+              private fun showList(title: String, data: String) {
+                  val lines = data.lines().filter { it.contains("|") }
+                  if (lines.isEmpty()) return toast("Empty")
+                  AlertDialog.Builder(this).setTitle(title).setItems(lines.map { it.substringBefore("|") }.toTypedArray()) { _, i -> web.loadUrl(lines[i].substringAfter("|")) }.show()
+              }
+              private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+              @Deprecated("Deprecated") override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 100) { uploadCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data)); uploadCallback = null }
+                  if (requestCode == 101 && resultCode == RESULT_OK) { val text = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() ?: return; bar.setText(text); go(text) }
+              }
+              @Deprecated("Deprecated") override fun onBackPressed() { if (web.canGoBack()) web.goBack() else super.onBackPressed() }
+          }
+          KOTEOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: searcher-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
